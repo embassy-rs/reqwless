@@ -7,6 +7,12 @@ use embedded_io_async::ReadExactError;
 
 mod fmt;
 
+// Provides the embassy-crypto drivers that are required at the root at link time.
+#[cfg(all(test, feature = "embedded-tls"))]
+use embassy_crypto_rand as _;
+#[cfg(all(test, feature = "embedded-tls"))]
+use embassy_crypto_rustcrypto as _;
+
 mod body_writer;
 pub mod client;
 pub mod headers;

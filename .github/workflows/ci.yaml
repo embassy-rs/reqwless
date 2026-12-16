@@ -39,3 +39,5 @@ jobs:
         run: |
           cargo test
           cargo test --no-default-features
+          cargo test --no-default-features --features embedded-tls
+          cargo test --no-default-features --features mbedtls-rs

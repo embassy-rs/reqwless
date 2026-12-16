@@ -6,7 +6,7 @@
 [![Matrix](https://img.shields.io/matrix/embassy-rs:matrix.org)](https://matrix.to/#/#embassy-rs:matrix.org)
 
 The `reqwless` crate implements an HTTP client that can be used in `no_std` environment, with any transport that implements the 
-traits from the `embedded-io` crate. No alloc or std lib required!
+traits from the `embedded-io` crate. No alloc or std lib required (except for the `rsa` feature)!
 
 It offers two sets of APIs:
 
@@ -52,7 +52,7 @@ Cargo.toml:
 
 ```toml
 reqwless = { version = "0.14.0", default-features = false, features = ["mbedtls-rs", "log"] }
-mbedtls-rs = { version = "0.1.0" }
+mbedtls-rs = { version = "0.4.0" }
 ```
 
 
@@ -92,6 +92,12 @@ let response = request.send(&mut header_buf).await.unwrap();
 ### embedded-tls
 `embedded-tls` only supports TLS 1.3, so to establish a connection the server must have this ssl protocol enabled.
 
+`embedded-tls` performs its cryptography, including random number generation, through [`embassy-crypto`](https://docs.embassy.dev/embassy-crypto).
+Your application must link `embassy-crypto` drivers for those operations, for example software implementations from `embassy-crypto-rustcrypto` and an RNG from `embassy-crypto-rand`, or your HAL's hardware drivers.
+
+`TlsVerify::Psk` is supported by default and only supports verification through a pre-shared key.
+`TlsVerify::Certificate` is only supported if the `webpki` feature is also enabled. It validates the server's certificate (including any certificate chains with intermediate CAs) against the configured CA, and checks the host name. It does not check validity dates, because `reqwless` has no clock.
+
 An addition to the tls version requirement, there is also a negotiation of supported algorithms during the establishing phase of the secure communication between the client and server.
 By default, the set of supported algorithms in `embedded-tls` is limited to algorithms that can run entirely on the stack.
 To test whether the server supports this limited set of algorithm, try and test the server using the following `openssl` command:
@@ -107,10 +113,9 @@ If the command fails, then try and run without the limited set of signature algo
 openssl s_client -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256 -connect hostname:443
 ```
 
-If this works, then there are two options. Either enable the signature algorithms on the server by changing the private key from RSA to ECDSA or ed25519, or enable RSA keys on the client by specifying the `alloc` feature.
-This enables `alloc` on `embedded-tls` which in turn enables RSA signature algorithms.
+If this works, then there are two options. Either enable the signature algorithms on the server by changing the private key from RSA to ECDSA or ed25519, or enable RSA signature algorithms on the client by specifying the `rsa` feature.
 
 
 # Minimum supported Rust version (MSRV)
 
-`reqwless` can compile on stable Rust 1.77 and up.
+`reqwless` can compile on stable Rust 1.95 and up.

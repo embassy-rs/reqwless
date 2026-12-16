@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+* Upgrade to defmt 1.x.
+* Upgrade to embedded-tls X.X.
+* Upgrade to mbedtls-rs 0.4.
+* `TlsConfig::new` for embedded-tls no longer takes a `seed`, because randomness now comes from the `embassy-crypto` RNG driver.
+* Add a `webpki` feature (enabled by default) to verify server certificates with embedded-tls's `webpki` verifier. This properly validates certificate chains including intermediate CAs.
+* Fix `HttpConnection::send` borrowing the connection for its entire lifetime, which made it unusable with `mbedtls-rs`.
+* Raise MSRV to Rust 1.95 (required by `embassy-crypto`).
+
 ## v0.14.0 (2026-01-12)
 
 * Upgrade to embedded-io 0.7
