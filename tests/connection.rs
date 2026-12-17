@@ -1,11 +1,19 @@
 #![allow(dead_code)]
 
 use embedded_io_adapters::tokio_1::FromTokio;
+// Provides the embassy-crypto drivers that are required at the root at link time.
+use embassy_crypto_rand as _;
+use embassy_crypto_rustcrypto as _;
 use embedded_io_async::{ErrorType, Read, Write};
 use embedded_nal_async::AddrType;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use reqwless::TryBufRead;
+use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Debug)]
 pub struct TestError;
@@ -100,5 +108,22 @@ impl embedded_nal_async::TcpConnect for TokioTcp {
         let stream = TcpStream::connect(remote).await?;
         let stream = FromTokio::new(stream);
         Ok(TokioStream(stream))
+    }
+}
+
+/// HTTP handler that echoes the request body back as the response body.
+pub async fn echo(req: hyper::Request<Incoming>) -> Result<hyper::Response<Incoming>, Infallible> {
+    Ok(hyper::Response::new(req.into_body()))
+}
+
+/// Accepts HTTP/1 connections on `listener` forever and serves each with [`echo`].
+pub async fn serve_echo(listener: TcpListener) {
+    loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service_fn(echo))
+                .await;
+        });
     }
 }

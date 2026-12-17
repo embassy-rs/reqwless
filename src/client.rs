@@ -14,15 +14,9 @@ use embedded_io::Error as _;
 use embedded_io::ErrorType;
 use embedded_io_async::{Read, Write};
 use embedded_nal_async::{Dns, TcpConnect};
-#[cfg(feature = "embedded-tls")]
-use embedded_tls::{
-    Aes128GcmSha256, CryptoProvider, NoClock, SignatureScheme, TlsError, TlsVerifier, pki::CertVerifier,
-};
+#[cfg(feature = "webpki")]
+use embedded_tls::{Aes128GcmSha256, InsecureIgnoreDates, TlsError, webpki::CertVerifier};
 use nourl::{Url, UrlScheme};
-#[cfg(feature = "embedded-tls")]
-use p256::ecdsa::{DerSignature, signature::SignerMut};
-#[cfg(feature = "embedded-tls")]
-use rand_core::CryptoRngCore;
 
 /// An async HTTP client that can establish a TCP connection and perform
 /// HTTP requests.
@@ -56,46 +50,9 @@ pub struct TlsConfig<'a, const RX_SIZE: usize = 4096, const TX_SIZE: usize = 409
 /// Type for TLS configuration of HTTP client.
 #[cfg(feature = "embedded-tls")]
 pub struct TlsConfig<'a> {
-    seed: u64,
     read_buffer: &'a mut [u8],
     write_buffer: &'a mut [u8],
     verify: TlsVerify<'a>,
-}
-
-#[cfg(feature = "embedded-tls")]
-struct Provider<'a> {
-    rng: rand_chacha::ChaCha8Rng,
-    verifier: CertVerifier<'a, Aes128GcmSha256, NoClock, 4096>,
-    cert: Option<embedded_tls::Certificate<&'a [u8]>>,
-    priv_key: Option<&'a [u8]>,
-}
-
-#[cfg(feature = "embedded-tls")]
-impl<'a> CryptoProvider for Provider<'a> {
-    type CipherSuite = Aes128GcmSha256;
-    type Signature = DerSignature;
-
-    fn rng(&mut self) -> impl CryptoRngCore {
-        &mut self.rng
-    }
-
-    fn verifier(&mut self) -> Result<&mut impl TlsVerifier<Self::CipherSuite>, TlsError> {
-        Ok(&mut self.verifier)
-    }
-
-    fn signer(&mut self) -> Result<(impl SignerMut<Self::Signature>, SignatureScheme), TlsError> {
-        use crate::fmt::Try;
-        use p256::{SecretKey, ecdsa::SigningKey};
-
-        let priv_key_bytes = self.priv_key.into_result().map_err(|_| TlsError::InvalidPrivateKey)?;
-        let secret_key = SecretKey::from_sec1_der(priv_key_bytes).map_err(|_| TlsError::InvalidPrivateKey)?;
-
-        Ok((SigningKey::from(secret_key), SignatureScheme::EcdsaSecp256r1Sha256))
-    }
-
-    fn client_cert(&mut self) -> Option<embedded_tls::Certificate<impl AsRef<[u8]>>> {
-        self.cert
-    }
 }
 
 /// Supported verification modes.
@@ -106,9 +63,14 @@ pub enum TlsVerify<'a> {
     /// Use pre-shared keys for verifying
     Psk { identity: &'a [u8], psk: &'a [u8] },
     /// Use certificates for verifying
+    ///
+    /// A chain of intermediate certificates is supported and properly validated.
+    /// Certificate validity dates are not checked.
+    ///
     /// ca: CA cert in DER format
     /// cert: Optional client cert in DER format (needed only for client verification)
     /// key: Optional client privkey in DER format (needed only for client verification)
+    #[cfg(feature = "webpki")]
     Certificate {
         ca: &'a [u8],
         cert: Option<&'a [u8]>,
@@ -118,9 +80,8 @@ pub enum TlsVerify<'a> {
 
 #[cfg(feature = "embedded-tls")]
 impl<'a> TlsConfig<'a> {
-    pub fn new(seed: u64, read_buffer: &'a mut [u8], write_buffer: &'a mut [u8], verify: TlsVerify<'a>) -> Self {
+    pub fn new(read_buffer: &'a mut [u8], write_buffer: &'a mut [u8], verify: TlsVerify<'a>) -> Self {
         Self {
-            seed,
             write_buffer,
             read_buffer,
             verify,
@@ -199,11 +160,15 @@ where
                     conn,
                     &mbedtls_rs::SessionConfig::Client(mbedtls_rs::ClientSessionConfig {
                         ca_chain: Some(tls.certificates.clone()),
-                        creds: tls.client_credentials.clone(),
+                        authentication: tls
+                            .client_credentials
+                            .clone()
+                            .map(mbedtls_rs::Authentication::Certificate),
                         server_name: None, // don't set it here because it would reference a local variable
                         auth_mode: mbedtls_rs::AuthMode::Required,
                         min_version: tls.version,
-                        alpn_protocols: None, // reqwless uses a fixed application layer protocol anyway 
+                        alpn_protocols: None, // reqwless uses a fixed application layer protocol anyway
+                        ..mbedtls_rs::ClientSessionConfig::new()
                     }),
                 )?;
                 session.set_server_name(core::ffi::CStr::from_bytes_with_nul(&servername).unwrap())?;
@@ -216,10 +181,7 @@ where
 
             #[cfg(feature = "embedded-tls")]
             if let Some(tls) = self.tls.as_mut() {
-                use embedded_tls::{TlsConfig, TlsContext};
-                use rand_chacha::ChaCha8Rng;
-                use rand_core::SeedableRng;
-                let rng = ChaCha8Rng::seed_from_u64(tls.seed);
+                use embedded_tls::{InsecureNoVerify, TlsConfig, TlsContext};
                 let mut config = TlsConfig::new().with_server_name(url.host());
 
                 let mut conn: embedded_tls::TlsConnection<'conn, T::Connection<'conn>, embedded_tls::Aes128GcmSha256> =
@@ -227,35 +189,31 @@ where
 
                 match tls.verify {
                     TlsVerify::None => {
-                        use embedded_tls::UnsecureProvider;
-                        conn.open(TlsContext::new(&config, UnsecureProvider::new(rng))).await?;
+                        conn.open(TlsContext::new(&config, InsecureNoVerify)).await?;
                     }
                     TlsVerify::Psk { identity, psk } => {
-                        use embedded_tls::UnsecureProvider;
                         config = config.with_psk(psk, &[identity]);
-                        conn.open(TlsContext::new(&config, UnsecureProvider::new(rng))).await?;
+                        conn.open(TlsContext::new(&config, InsecureNoVerify)).await?;
                     }
+                    #[cfg(feature = "webpki")]
                     TlsVerify::Certificate { ca, cert, key } => {
-                        use embedded_tls::Certificate;
+                        use embedded_tls::{Certificate, PrivateKey};
 
-                        let cert = cert.and_then(|cert| Some(Certificate::X509(cert)));
-                        let key = if let Some(key) = key {
-                            let k = pkcs8::PrivateKeyInfo::try_from(key).map_err(|_| TlsError::InvalidPrivateKey)?;
-                            Some(k.private_key)
-                        } else {
-                            None
-                        };
+                        let verifier: CertVerifier<'_, Aes128GcmSha256, InsecureIgnoreDates, 4096> =
+                            CertVerifier::new(Certificate::X509(ca));
+                        let key = key
+                            .map(|key| {
+                                let k =
+                                    pkcs8::PrivateKeyInfoRef::try_from(key).map_err(|_| TlsError::InvalidPrivateKey)?;
+                                PrivateKey::from_sec1_der(k.private_key.as_bytes())
+                            })
+                            .transpose()?;
 
-                        conn.open(TlsContext::new(
-                            &config,
-                            Provider {
-                                rng: rng,
-                                verifier: embedded_tls::pki::CertVerifier::new(Certificate::X509(ca)),
-                                cert,
-                                priv_key: key,
-                            },
-                        ))
-                        .await?;
+                        let mut context = TlsContext::new(&config, verifier);
+                        if let (Some(cert), Some(key)) = (cert, key.as_ref()) {
+                            context = context.with_client_cert(Certificate::X509(cert), key);
+                        }
+                        conn.open(context).await?;
                     }
                 }
 
@@ -377,11 +335,11 @@ where
     /// The response headers are stored in the provided rx_buf, which should be sized to contain at least the response headers.
     ///
     /// The response is returned.
-    pub async fn send<'req, 'buf, B: RequestBody>(
-        &'conn mut self,
+    pub async fn send<'resp, 'req, 'buf, B: RequestBody>(
+        &'resp mut self,
         request: Request<'req, B>,
         rx_buf: &'buf mut [u8],
-    ) -> Result<Response<'conn, 'buf, HttpConnection<'conn, T>>, Error> {
+    ) -> Result<Response<'resp, 'buf, HttpConnection<'conn, T>>, Error> {
         self.write_request(&request).await?;
         self.flush().await?;
         Response::read(self, request.method, rx_buf).await
@@ -784,10 +742,13 @@ mod tests {
     #[tokio::test]
     async fn with_empty_body() {
         let mut buffer = VecBuffer::default();
-        let mut conn = HttpConnection::Plain(&mut buffer);
 
-        let request = Request::new(Method::POST, "/").body([].as_slice()).build();
-        conn.write_request(&request).await.unwrap();
+        {
+            let mut conn = HttpConnection::Plain(&mut buffer);
+
+            let request = Request::new(Method::POST, "/").body([].as_slice()).build();
+            conn.write_request(&request).await.unwrap();
+        }
 
         assert_eq!(b"POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n", buffer.0.as_slice());
     }
@@ -795,10 +756,13 @@ mod tests {
     #[tokio::test]
     async fn with_known_body() {
         let mut buffer = VecBuffer::default();
-        let mut conn = HttpConnection::Plain(&mut buffer);
 
-        let request = Request::new(Method::POST, "/").body(b"BODY".as_slice()).build();
-        conn.write_request(&request).await.unwrap();
+        {
+            let mut conn = HttpConnection::Plain(&mut buffer);
+
+            let request = Request::new(Method::POST, "/").body(b"BODY".as_slice()).build();
+            conn.write_request(&request).await.unwrap();
+        }
 
         assert_eq!(b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nBODY", buffer.0.as_slice());
     }
@@ -821,11 +785,14 @@ mod tests {
     #[tokio::test]
     async fn with_unknown_body_unbuffered() {
         let mut buffer = VecBuffer::default();
-        let mut conn = HttpConnection::Plain(&mut buffer);
 
-        static CHUNKS: [&'static [u8]; 2] = [b"PART1", b"PART2"];
-        let request = Request::new(Method::POST, "/").body(ChunkedBody(&CHUNKS)).build();
-        conn.write_request(&request).await.unwrap();
+        {
+            let mut conn = HttpConnection::Plain(&mut buffer);
+
+            static CHUNKS: [&'static [u8]; 2] = [b"PART1", b"PART2"];
+            let request = Request::new(Method::POST, "/").body(ChunkedBody(&CHUNKS)).build();
+            conn.write_request(&request).await.unwrap();
+        }
 
         assert_eq!(
             b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nPART1\r\n5\r\nPART2\r\n0\r\n\r\n",
@@ -837,11 +804,14 @@ mod tests {
     async fn with_unknown_body_buffered() {
         let mut buffer = VecBuffer::default();
         let mut tx_buf = [0; 1024];
-        let mut conn = HttpConnection::Plain(&mut buffer).into_buffered(&mut tx_buf);
 
-        static CHUNKS: [&'static [u8]; 2] = [b"PART1", b"PART2"];
-        let request = Request::new(Method::POST, "/").body(ChunkedBody(&CHUNKS)).build();
-        conn.write_request(&request).await.unwrap();
+        {
+            let mut conn = HttpConnection::Plain(&mut buffer).into_buffered(&mut tx_buf);
+
+            static CHUNKS: [&'static [u8]; 2] = [b"PART1", b"PART2"];
+            let request = Request::new(Method::POST, "/").body(ChunkedBody(&CHUNKS)).build();
+            conn.write_request(&request).await.unwrap();
+        }
 
         assert_eq!(
             b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\na\r\nPART1PART2\r\n0\r\n\r\n",
