@@ -277,6 +277,8 @@ where
     PlainBuffered(BufferedWrite<'conn, C>),
     #[cfg(feature = "mbedtls-rs")]
     Tls(mbedtls_rs::Session<'conn, C>),
+    #[cfg(feature = "mbedtls-rs")]
+    TlsBuffered(BufferedWrite<'conn, mbedtls_rs::Session<'conn, C>>),
     #[cfg(feature = "embedded-tls")]
     Tls(embedded_tls::TlsConnection<'conn, C, embedded_tls::Aes128GcmSha256>),
     #[cfg(all(not(feature = "embedded-tls"), not(feature = "mbedtls-rs")))]
@@ -293,6 +295,8 @@ where
             HttpConnection::Plain(_) => defmt::write!(fmt, "Plain"),
             HttpConnection::PlainBuffered(_) => defmt::write!(fmt, "PlainBuffered"),
             HttpConnection::Tls(_) => defmt::write!(fmt, "Tls"),
+            #[cfg(feature = "mbedtls-rs")]
+            HttpConnection::TlsBuffered(_) => defmt::write!(fmt, "TlsBuffered"),
         }
     }
 }
@@ -306,6 +310,8 @@ where
             HttpConnection::Plain(_) => f.debug_tuple("Plain").finish(),
             HttpConnection::PlainBuffered(_) => f.debug_tuple("PlainBuffered").finish(),
             HttpConnection::Tls(_) => f.debug_tuple("Tls").finish(),
+            #[cfg(feature = "mbedtls-rs")]
+            HttpConnection::TlsBuffered(_) => f.debug_tuple("TlsBuffered").finish(),
         }
     }
 }
@@ -316,8 +322,8 @@ where
 {
     /// Turn the request into a buffered request.
     ///
-    /// This is only relevant if no TLS is used, as `embedded-tls` buffers internally and we reuse
-    /// its buffer for non-TLS connections.
+    /// Relevant for plain connections and `mbedtls-rs` TLS connections; `embedded-tls` buffers
+    /// internally and we reuse its buffer for non-TLS connections.
     pub fn into_buffered<'buf>(self, tx_buf: &'buf mut [u8]) -> HttpConnection<'buf, T>
     where
         'conn: 'buf,
@@ -325,6 +331,11 @@ where
         match self {
             HttpConnection::Plain(conn) => HttpConnection::PlainBuffered(BufferedWrite::new(conn, tx_buf)),
             HttpConnection::PlainBuffered(conn) => HttpConnection::PlainBuffered(conn),
+            #[cfg(feature = "mbedtls-rs")]
+            HttpConnection::Tls(tls) => HttpConnection::TlsBuffered(BufferedWrite::new(tls, tx_buf)),
+            #[cfg(feature = "mbedtls-rs")]
+            HttpConnection::TlsBuffered(tls) => HttpConnection::TlsBuffered(tls),
+            #[cfg(not(feature = "mbedtls-rs"))]
             HttpConnection::Tls(tls) => HttpConnection::Tls(tls),
         }
     }
@@ -383,6 +394,14 @@ where
                             body.write(&mut writer).await?;
                             writer.terminate().await.map_err(|e| e.kind())?;
                         }
+                        #[cfg(feature = "mbedtls-rs")]
+                        HttpConnection::TlsBuffered(buffered) => {
+                            let (conn, buf, unwritten) = buffered.split();
+                            let mut writer = BufferingChunkedBodyWriter::new_with_data(conn, buf, unwritten);
+                            body.write(&mut writer).await?;
+                            writer.terminate().await.map_err(|e| e.kind())?;
+                            buffered.clear();
+                        }
                         #[cfg(all(not(feature = "embedded-tls"), not(feature = "mbedtls-rs")))]
                         HttpConnection::Tls(_) => unreachable!(),
                     };
@@ -410,6 +429,8 @@ where
             Self::PlainBuffered(conn) => conn.read(buf).await.map_err(|e| e.kind()),
             #[cfg(any(feature = "embedded-tls", feature = "mbedtls-rs"))]
             Self::Tls(conn) => conn.read(buf).await.map_err(|e| e.kind()),
+            #[cfg(feature = "mbedtls-rs")]
+            Self::TlsBuffered(conn) => conn.read(buf).await.map_err(|e| e.kind()),
             #[cfg(not(any(feature = "embedded-tls", feature = "mbedtls-rs")))]
             _ => unreachable!(),
         }
@@ -426,6 +447,8 @@ where
             Self::PlainBuffered(conn) => conn.write(buf).await.map_err(|e| e.kind()),
             #[cfg(any(feature = "embedded-tls", feature = "mbedtls-rs"))]
             Self::Tls(conn) => conn.write(buf).await.map_err(|e| e.kind()),
+            #[cfg(feature = "mbedtls-rs")]
+            Self::TlsBuffered(conn) => conn.write(buf).await.map_err(|e| e.kind()),
             #[cfg(not(any(feature = "embedded-tls", feature = "mbedtls-rs")))]
             _ => unreachable!(),
         }
@@ -437,6 +460,8 @@ where
             Self::PlainBuffered(conn) => conn.flush().await.map_err(|e| e.kind()),
             #[cfg(any(feature = "embedded-tls", feature = "mbedtls-rs"))]
             Self::Tls(conn) => conn.flush().await.map_err(|e| e.kind()),
+            #[cfg(feature = "mbedtls-rs")]
+            Self::TlsBuffered(conn) => conn.flush().await.map_err(|e| e.kind()),
             #[cfg(not(any(feature = "embedded-tls", feature = "mbedtls-rs")))]
             _ => unreachable!(),
         }
@@ -462,8 +487,8 @@ where
 {
     /// Turn the request into a buffered request.
     ///
-    /// This is only relevant if no TLS is used, as `embedded-tls` buffers internally and we reuse
-    /// its buffer for non-TLS connections.
+    /// Relevant for plain connections and `mbedtls-rs` TLS connections; `embedded-tls` buffers
+    /// internally and we reuse its buffer for non-TLS connections.
     pub fn into_buffered<'buf>(self, tx_buf: &'buf mut [u8]) -> HttpRequestHandle<'buf, C, B>
     where
         'conn: 'buf,
@@ -555,10 +580,10 @@ impl<'res, C> HttpResource<'res, C>
 where
     C: Read + Write,
 {
-    /// Turn the resource into a buffered resource
+    /// Turn the resource into a buffered resource.
     ///
-    /// This is only relevant if no TLS is used, as `embedded-tls` buffers internally and we reuse
-    /// its buffer for non-TLS connections.
+    /// Relevant for plain connections and `mbedtls-rs` TLS connections; `embedded-tls` buffers
+    /// internally and we reuse its buffer for non-TLS connections.
     pub fn into_buffered<'buf>(self, tx_buf: &'buf mut [u8]) -> HttpResource<'buf, C>
     where
         'res: 'buf,
